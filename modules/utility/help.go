@@ -8,10 +8,11 @@ func handleHelp(m *telegram.NewMessage) error {
 	helpText := `🤖 **Zeno Help**
 
 **AI & Search**
-• /ask <query or reply> — Gemini (alias: /askai)
+• /ask <query or reply> — ask the AI, then tap Grok, Gemini or Subq to pick who answers (alias: /askai)
 • /search <query or reply> — web search (Perplexity)
 • @ask <query> — same as /ask
-• /grok <prompt> — ask Grok. Reply to a file to share it via a 1h link from your S3
+• /grok <prompt> — straight to Grok, no picker. Attached and replied files are shared with it by link
+• Images and videos from the AI arrive as files. Tap "Send as media" under one to get it as a normal photo or video
 • Reply to the bot — continues the AI chat
 • Reply to text/media with /ask or @ask — that message is sent as context
 

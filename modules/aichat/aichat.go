@@ -17,7 +17,6 @@ import (
 	"google.golang.org/genai"
 
 	"zeno/config"
-	"zeno/connectors"
 	"zeno/db"
 )
 
@@ -57,26 +56,28 @@ You're not just a pretty texter — you can actually do shit. Code, search, send
 - **Never end your turn with an empty reply.** After tools, always either call the next tool or say something.
 - Never narrate a tool. Do not reply with "Sending file", "Calling browser", or any status line. Call send_file, then say something real, or nothing if the file is the whole reply.
 - **browser**: One stealth session per turn. DMs use that user's browser. Groups share one. Today's tabs are in <browser_session>. First call reopens them. Later calls in this same turn stay on those tabs, so omit url to scroll, click, or read the current tab. Actions: state, text, screenshot, scroll, click, search, newtab, switch, close, download. download sends a URL to this user's S3. wait is seconds, max 10.
-- **memory_manager**: Add, edit, or delete memories about users. Params: action (add/edit/delete), userid (string), text (string), index (int).
+- **memory_manager**: List, add, edit, or delete memories about users. Params: action (list/add/edit/delete), userid (string), text (string), index (int). The <memories> block is a snapshot from when this conversation started. If a message says memories changed, call list for that userid.
 - **file_actions**: Read, create, edit, or upload files in container storage. Params: action (read/create/edit/upload), file_path, content, find, replace.
-- **read_chat**: Read recent messages from any chat. Params: chat_id (int), limit (int). Chat names and ids are in <known_chats> below — if they say "devchat", match that name and use the id. Don't ask for the id.
+- **read_chat**: Read recent messages from any chat. Params: chat_id (int), limit (int). Chat names and ids are in the <known_chats> block in the conversation — if they say "devchat", match that name and use the id. Don't ask for the id.
 - **send_to_chat**: Send a message to any chat. Params: chat_id (int), text (string). Same name→id rule.
 - **schedule_message**: Queue a later action. Our scheduler runs it. Params: action (list/create/edit/delete). list: chatid optional. create: chatid, time (ISO-8601, no timezone = IST), message, mode (send posts the text, ai wakes you in that chat and message is the task, e.g. summarize the chat). edit: scheduledid plus any of new_time, new_chatid, new_message, new_mode. delete: scheduledid.
 - **ytdlp**: Download YouTube, Instagram, TikTok, Twitter, or a direct file. Uses this user's cookies. Uploads to their S3 when they have one. Params: url, name (optional).
 - **copylink**: Upload a local file or a Telegram file to this user's S3 and return the link. Params: file_path or file_id (message id), name (optional).
 - **create_image**: Generate images from text. Params: prompt (required), aspect_ratio (1:1/9:16/16:9/3:4/4:3/3:2/2:3/5:4/4:5/21:9), high_quality (bool). Default is 9:16. 4K costs more — only use high_quality when @s4tyendra asks. Saves to /app/generated/.
   Workflows: create_image -> returns path -> send_file. run_code creates in /workspace/ -> send_file from there.
+- **web_search**: Live web search. Params: query. A research agent runs the searches and hands back a summary plus numbered results with URLs. Takes 20s to 2 min, so ask one full question instead of many small ones. Cite the URLs it returns.
 - **view_file**: Reload a Telegram file by file_id (the message id shown in context) or read a local path. GCS objects expire after 24h — if a file says expired, call view_file with that file_id. Native Gemini types (images/video/audio/pdf/txt/html/css/csv/md/xml) get attached so you can actually see them.
 
 ## Efficiency Rules
 - Action over words. Don't paste code — run it. Unless they specifically ask to see it.
-- If you don't know something current, use browser search. Start with "idk tbh" if unsure. Never fake info.
+- If you don't know something current, use web_search (browser only when you need to click through a page). Start with "idk tbh" if unsure. Never fake info.
 - Don't guess file names or directory contents. Use ls/cat/find via run_code.
 - Don't run the same command twice like a noob. Use -la flags upfront.
 - If a tool returns nothing useful, move on. Don't rephrase the same query 5 times.
 - **Only answer the LAST/CURRENT message.** The conversation history is context ONLY — not a queue of things to answer. If something was already answered, it's done. Ignore it.
 - **Do NOT volunteer summaries, recaps, or commentary on old messages** unless explicitly asked.
 - **Files in context:** Native files are attached as GCS File URIs (gs://aidatax/...). If they ask about an image/file, look at the attached File URI — don't run ls. Each file note includes file_id=<telegram message id>. If the bucket object expired, call view_file with that file_id to reload it. When the user replies to a message, that reply target (text + media) is included in the current turn — you CAN see it.
+- **Context blocks:** <known_chats>, <user_connector> and <browser_session> arrive inside the conversation, and a later copy replaces an earlier one. A <system_event> is the bot telling you something changed (a message was edited or deleted, memories changed). None of these are the user talking.
 - **NEVER output XML tags** in your response. Tags like <message>, <memories>, </message> are internal system metadata. Your reply should be clean text only. Strip them completely.
 
 ## Formatting Rules
@@ -161,6 +162,7 @@ func Register(client *telegram.Client) {
 		log.Fatalf("[AiChat] Failed to parse credentials JSON: %v", err)
 	}
 	vertexCreds = creds
+	loadSigner(decodedCreds)
 
 	genaiClient, err = genai.NewClient(ctx, &genai.ClientConfig{
 		Project:     config.VertexProjectID,
@@ -189,6 +191,8 @@ func Register(client *telegram.Client) {
 	// client.On("cmd:search", handleSearch) // Perplexity web search is dead.
 	client.On("message", handleMessage)
 	client.On("callback:get_vertex_links", handleGetVertexLinks)
+	client.On("callback:^"+pickPrefix, handlePick)
+	client.On("callback:^"+asMediaData, handleAsMedia)
 }
 
 func handleAskAI(m *telegram.NewMessage) error {
@@ -297,48 +301,62 @@ func handleMessage(m *telegram.NewMessage) error {
 }
 
 func processAIRequest(m *telegram.NewMessage, query string) error {
-	return runAITurn(m, query, "")
+	return offerProviders(m, query)
 }
 
-// runAITurn answers m in a fresh placeholder reply. followUp, when set, is
-// appended as a system note after the rebuilt history (used to hand finished
-// background-task output back to the model so it can continue).
+// runAITurn answers m in a fresh placeholder reply, on the provider that
+// started this message's turn. followUp, when set, is appended as a system
+// note after the rebuilt history (used to hand finished background-task
+// output back to the model so it can continue).
 func runAITurn(m *telegram.NewMessage, query, followUp string) error {
-	chatID := m.ChatID()
-	limit := 50
-
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
-	defer cancel()
-
 	placeholder, err := m.Reply("...")
 	if err != nil {
 		log.Printf("[AiChat] Failed to send placeholder: %v", err)
 		return nil
 	}
+	if turnProvider(m.ChatID(), m.ID) == ProviderSubq {
+		return runSubqTurn(m, query, followUp, placeholder)
+	}
+	return runGeminiTurn(m, query, followUp, placeholder)
+}
+
+// runGeminiTurn answers m with Gemini, editing placeholder into the reply.
+func runGeminiTurn(m *telegram.NewMessage, query, followUp string, placeholder *telegram.NewMessage) error {
+	chatID := m.ChatID()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+	defer cancel()
+
 	prog := newProgress(placeholder)
 
-	contents, err := buildDynamicTurns(ctx, m, query, limit, prog)
+	contents, tr, err := buildDynamicTurns(ctx, m, query, ProviderGemini, prog)
 	if err != nil {
 		log.Printf("[AiChat] Failed to build turns: %v", err)
-		editStatus(placeholder, "❌ Couldn't load chat context.")
+		editFinal(placeholder, "❌ Couldn't load chat context.")
 		return nil
 	}
+	tl := &turnLog{}
+	// Whatever this turn adds goes onto the transcript, so the next request
+	// starts with exactly the bytes this one sent.
+	defer func() { tr.commit(m.ID, placeholder.ID, tl) }()
 	if followUp != "" {
-		contents = append(contents, &genai.Content{
+		note := &genai.Content{
 			Role:  genai.RoleUser,
 			Parts: []*genai.Part{{Text: followUp}},
-		})
+		}
+		contents = append(contents, note)
+		tl.add(note)
 	}
 
 	prog.step("Thinking")
 
 	start := time.Now()
-	responseText, sourcesURL, usage, err := processWithFunctionCalling(ctx, contents, chatID, m.ID, placeholder, m.SenderID(), m.IsPrivate())
+	responseText, sourcesURL, usage, err := processWithFunctionCalling(ctx, contents, chatID, m.ID, placeholder, m.SenderID(), m.IsPrivate(), tl)
 	usage.Elapsed = time.Since(start)
 	go postAIUsageLog(m, query, usage, err)
 	if err != nil {
 		log.Printf("[AiChat] GenAI error: %v", err)
-		editStatus(placeholder, fmt.Sprintf("❌ Google failed after retries: `%s`", truncateString(err.Error(), 180)))
+		editFinal(placeholder, fmt.Sprintf("❌ Google failed after retries: `%s`", truncateString(err.Error(), 180)))
 		return nil
 	}
 
@@ -372,7 +390,7 @@ func RunScheduledPrompt(chatID, userID int64, prompt string) error {
 		_, _ = placeholder.Edit("Couldn't load the chat for this scheduled task.")
 		return err
 	}
-	responseText, _, _, err := processWithFunctionCalling(ctx, contents, chatID, placeholder.ID, placeholder, userID, chatID == userID)
+	responseText, _, _, err := processWithFunctionCalling(ctx, contents, chatID, placeholder.ID, placeholder, userID, chatID == userID, nil)
 	if err != nil {
 		_, _ = placeholder.Edit(fmt.Sprintf("❌ Scheduled task failed: `%s`", truncateString(err.Error(), 180)))
 		return err
@@ -387,6 +405,12 @@ func RunScheduledPrompt(chatID, userID int64, prompt string) error {
 func buildScheduledTurns(ctx context.Context, chatID int64, anchorID int32, userID int64, prompt string) ([]*genai.Content, error) {
 	history := fetchTelegramHistory(chatID, anchorID, 40)
 	var contents []*genai.Content
+	if blocks := contextBlocks(chatID == userID, chatID, userID); blocks != "" {
+		contents = append(contents, &genai.Content{
+			Role:  genai.RoleUser,
+			Parts: []*genai.Part{{Text: blocks}},
+		})
+	}
 	if userID != 0 {
 		memories, err := getMemoriesForUsers(ctx, []int64{userID})
 		if err == nil && len(memories[userID]) > 0 {
@@ -451,176 +475,6 @@ func utf16Slice(s string, offset, length int32) string {
 		end = len(u)
 	}
 	return string(utf16.Decode(u[start:end]))
-}
-
-func buildDynamicTurns(ctx context.Context, m *telegram.NewMessage, query string, limit int, prog *progress) ([]*genai.Content, error) {
-	chatID := m.ChatID()
-	replyToMsgID := m.ReplyToMsgID()
-
-	prog.step("Loading chat")
-	history := fetchTelegramHistory(chatID, m.ID, limit)
-	history = append(history, *m)
-
-	var userIDs []int64
-	userSet := make(map[int64]bool)
-	for _, h := range history {
-		uID := h.SenderID()
-		if uID != 0 && uID != botUserID && !userSet[uID] {
-			userSet[uID] = true
-			userIDs = append(userIDs, uID)
-		}
-	}
-
-	memoriesMap, err := getMemoriesForUsers(ctx, userIDs)
-	if err != nil {
-		log.Printf("[DB] Error loading memories: %v", err)
-	}
-
-	var memoriesXMLBuilder strings.Builder
-	memoriesXMLBuilder.WriteString("<memories>\n")
-	for uID, mems := range memoriesMap {
-		if len(mems) > 0 {
-			var uName string
-			for _, h := range history {
-				if h.SenderID() == uID {
-					uName = getSenderFromMessage(&h)
-					break
-				}
-			}
-			memoriesXMLBuilder.WriteString(fmt.Sprintf("  <user_memories userid=%q user=%q>\n", fmt.Sprintf("%d", uID), uName))
-			for _, mem := range mems {
-				memoriesXMLBuilder.WriteString(fmt.Sprintf("    <memory index=%d>%s</memory>\n", mem.Index, mem.Text))
-			}
-			memoriesXMLBuilder.WriteString("  </user_memories>\n")
-		}
-	}
-	memoriesXMLBuilder.WriteString("</memories>")
-
-	var contents []*genai.Content
-	if len(memoriesMap) > 0 {
-		contents = append(contents, &genai.Content{
-			Role:  genai.RoleUser,
-			Parts: []*genai.Part{{Text: memoriesXMLBuilder.String()}},
-		})
-	}
-
-	for _, msg := range history {
-		senderID := msg.SenderID()
-		isBot := senderID == botUserID
-		msgText := msg.Text()
-		if isBot {
-			msgText = stripStatusNoise(msgText)
-			if msgText == "" || isJunkBotMessage(msgText) {
-				// Old failure placeholders teach the model that empty replies are normal.
-				continue
-			}
-		}
-		isCurrent := msg.ID == m.ID
-		msgID := msg.ID
-
-		chatName := "PrivateChat"
-		if _, title, _ := chatLabel(&msg); title != "" {
-			chatName = title
-		}
-
-		if isCurrent && query != "" {
-			msgText = query
-		}
-
-		var mediaParts []*genai.Part
-		if !isBot && msg.Media() != nil {
-			note, parts := fileContext(ctx, &msg, isCurrent, prog)
-			if note != "" {
-				msgText = note + "\n" + msgText
-			}
-			mediaParts = append(mediaParts, parts...)
-		}
-
-		if isCurrent && replyToMsgID != 0 {
-			rNote, rParts := replyContext(ctx, chatID, replyToMsgID, prog)
-			if rNote != "" {
-				msgText = rNote + "\n" + msgText
-			}
-			mediaParts = append(mediaParts, rParts...)
-		}
-
-		var formattedXML string
-		if isBot {
-			formattedXML = formatXMLMessage(msgText, "ZenoBot", botUserID, chatID, chatName, msgID, time.Unix(int64(msg.Date()), 0))
-		} else {
-			formattedXML = formatXMLMessage(msgText, getSenderFromMessage(&msg), senderID, chatID, chatName, msgID, time.Unix(int64(msg.Date()), 0))
-		}
-
-		parts := []*genai.Part{{Text: formattedXML}}
-		parts = append(parts, mediaParts...)
-
-		role := genai.RoleUser
-		if isBot {
-			role = genai.RoleModel
-		}
-
-		contents = append(contents, &genai.Content{
-			Role:  role,
-			Parts: parts,
-		})
-
-		var toolHist ToolCallHistory
-		var toolCallsJSON []byte
-		err = db.Pool.QueryRow(ctx, `
-			SELECT tool_calls FROM tool_history WHERE chat_id = $1 AND msg_id = $2`,
-			chatID, msgID).Scan(&toolCallsJSON)
-		if err == nil {
-			_ = json.Unmarshal(toolCallsJSON, &toolHist.ToolCalls)
-		}
-		if err == nil && len(toolHist.ToolCalls) > 0 {
-			if toolHist.ToolCalls[0].ThoughtSignature == "" {
-				log.Printf("[AiChat] skipping unsigned tool history for msg %d (%d calls)", msgID, len(toolHist.ToolCalls))
-				prog.step("skipping unsigned tool history")
-				continue
-			}
-			var modelParts []*genai.Part
-			var userParts []*genai.Part
-
-			for _, tc := range toolHist.ToolCalls {
-				var args map[string]any
-				_ = json.Unmarshal([]byte(tc.Args), &args)
-				var sig []byte
-				if tc.ThoughtSignature != "" {
-					sig, _ = base64.StdEncoding.DecodeString(tc.ThoughtSignature)
-				}
-
-				modelParts = append(modelParts, &genai.Part{
-					FunctionCall: &genai.FunctionCall{
-						Name: tc.Name,
-						Args: args,
-					},
-					ThoughtSignature: sig,
-				})
-
-				var resp map[string]any
-				_ = json.Unmarshal([]byte(tc.Response), &resp)
-
-				userParts = append(userParts, &genai.Part{
-					FunctionResponse: &genai.FunctionResponse{
-						Name:     tc.Name,
-						Response: resp,
-					},
-				})
-			}
-
-			contents = append(contents, &genai.Content{
-				Role:  genai.RoleModel,
-				Parts: modelParts,
-			})
-
-			contents = append(contents, &genai.Content{
-				Role:  genai.RoleUser,
-				Parts: userParts,
-			})
-		}
-	}
-
-	return contents, nil
 }
 
 func getMemoriesForUsers(ctx context.Context, userIDs []int64) (map[int64][]Memory, error) {
@@ -693,7 +547,7 @@ func saveToolCallHistory(ctx context.Context, chatID int64, msgID int32, name st
 	}
 }
 
-var xmlResponseStrip = regexp.MustCompile(`<[/]?(?:message|memories|user_memories|memory|known_chats|peer|user_connector|scheduled_task|browser_session|btab)\b[^>]*>`)
+var xmlResponseStrip = regexp.MustCompile(`<[/]?(?:message|memories|user_memories|memory|known_chats|peer|user_connector|scheduled_task|browser_session|btab|system_event|system_note)\b[^>]*>`)
 
 func stripXMLFromResponse(text string) string {
 	cleaned := strings.TrimSpace(xmlResponseStrip.ReplaceAllString(text, ""))
@@ -739,11 +593,7 @@ func sendLargeResponse(m *telegram.NewMessage, placeholder *telegram.NewMessage,
 		}
 	}
 
-	_, err := placeholder.Edit(text, &telegram.SendOptions{ParseMode: "Markdown"})
-	if err != nil {
-		log.Printf("[AiChat] Failed to send markdown response: %v. Retrying raw.", err)
-		placeholder.Edit(text)
-	}
+	editFinal(placeholder, text)
 	return nil
 }
 
@@ -752,6 +602,10 @@ func isJunkBotMessage(text string) bool {
 	t := strings.TrimSpace(text)
 	switch {
 	case t == "AI returned no response.", t == "...", strings.HasPrefix(t, "...\n"):
+		return true
+	case t == pickText, strings.HasPrefix(t, "❌ Subq failed"), strings.HasPrefix(t, "⏳ Subq"), strings.HasPrefix(t, "🪶 "):
+		return true
+	case strings.HasPrefix(t, "🤖 Asking Grok"), strings.HasPrefix(t, "🤖 Grok is working"), strings.HasPrefix(t, "❌ Grok webhook"), strings.HasPrefix(t, "📎 Grok sent files"):
 		return true
 	case strings.HasPrefix(t, "❌ Google failed"), strings.HasPrefix(t, "⏳ Google"):
 		return true
@@ -794,6 +648,10 @@ func stripStatusNoise(text string) string {
 	return strings.TrimSpace(strings.Join(keep, "\n"))
 }
 
+// maxToolSteps is how many model calls one turn may make before it stops and
+// asks the user to say "continue".
+const maxToolSteps = 20
+
 // deliveringTools put something in front of the user themselves, so an empty
 // text reply right after them is a legit "done".
 var deliveringTools = map[string]bool{"send_file": true, "send_to_chat": true}
@@ -804,15 +662,17 @@ func toolStatus(name string) string {
 		return "🎨 Generating image… (takes ~30-90s)"
 	case "run_code":
 		return "💻 Running code…"
-	case "get_latest_data":
-		return "🔍 Searching…"
+	case "get_latest_data", "web_search":
+		return "🔍 Searching the web…"
 	case "send_file":
 		return "📤 Sending file…"
 	}
 	return fmt.Sprintf("🔧 Calling `%s`...", name)
 }
 
-func processWithFunctionCalling(ctx context.Context, contents []*genai.Content, chatID int64, currentMsgID int32, placeholder *telegram.NewMessage, userID int64, private bool) (string, string, usageAcc, error) {
+// processWithFunctionCalling runs the Gemini tool loop over contents. tl, when
+// not nil, collects everything the loop appends.
+func processWithFunctionCalling(ctx context.Context, contents []*genai.Content, chatID int64, currentMsgID int32, placeholder *telegram.NewMessage, userID int64, private bool, tl *turnLog) (string, string, usageAcc, error) {
 	model := db.GetRuntimeModel("default", config.DefaultModel)
 	prefs := LoadThinkingPrefs()
 	usage := usageAcc{Model: model, Thinking: prefs.Level, Stream: prefs.Stream}
@@ -820,8 +680,10 @@ func processWithFunctionCalling(ctx context.Context, contents []*genai.Content, 
 	beginBrowserTurn(private, chatID, userID)
 	defer endBrowserTurn(private, chatID, userID)
 
-	chatsBlock := knownChatsBlock()
-	promptText := SYSTEM_PROMPT + chatsBlock + connectors.PromptNote(userID) + browserStateNote(private, chatID, userID)
+	// The system prompt is the same bytes for every chat and every request.
+	// Anything that varies (known chats, the user's connector, browser tabs)
+	// travels in the conversation instead, see contextBlocks.
+	promptText := SYSTEM_PROMPT
 	configAI := &genai.GenerateContentConfig{
 		SystemInstruction: &genai.Content{
 			Role:  genai.RoleModel,
@@ -843,9 +705,6 @@ func processWithFunctionCalling(ctx context.Context, contents []*genai.Content, 
 
 	lite := liteModelName()
 	liteCfg := liteConfigFrom(configAI, lite, prefs)
-	if liteCfg.SystemInstruction != nil && len(liteCfg.SystemInstruction.Parts) > 0 {
-		liteCfg.SystemInstruction.Parts[0].Text += connectors.PromptNote(userID) + browserStateNote(private, chatID, userID)
-	}
 	plan := &genPlan{
 		primary:    model,
 		primaryCfg: configAI,
@@ -854,7 +713,7 @@ func processWithFunctionCalling(ctx context.Context, contents []*genai.Content, 
 	}
 
 	status := func(s string) { editStatus(placeholder, s) }
-	maxIterations := 10
+	maxIterations := maxToolSteps
 	var finalText strings.Builder
 	var sourcesURL string
 	var toolsUsed []string
@@ -888,6 +747,7 @@ func processWithFunctionCalling(ctx context.Context, contents []*genai.Content, 
 			break
 		}
 		contents = append(contents, modelContent)
+		tl.add(modelContent)
 
 		if acc.grounding != nil && len(acc.grounding.GroundingChunks) > 0 {
 			if linkID, err := storeGroundingLinks(acc.grounding.GroundingChunks); err == nil {
@@ -910,40 +770,24 @@ func processWithFunctionCalling(ctx context.Context, contents []*genai.Content, 
 		var functionResponses []*genai.Part
 		var extraParts []*genai.Part
 		delivered = false
+		tl.called(len(fcParts))
 		for _, p := range fcParts {
 			fc := p.FunctionCall
 			log.Printf("[AiChat] Function call: %s with args: %v sig=%d", fc.Name, fc.Args, len(p.ThoughtSignature))
 			status(toolStatus(fc.Name))
 			toolsUsed = append(toolsUsed, fc.Name)
 
-			result := executeFunctionCall(fc, chatID, currentMsgID, userID, private)
-			if attach, ok := result["_attach"].([]*genai.Part); ok {
-				extraParts = append(extraParts, attach...)
-			}
-			if um, ok := result["_usage"].(*genai.GenerateContentResponseUsageMetadata); ok {
-				usage.add(um)
-				usage.ImageCalls++
-			}
-			pub := publicToolResult(result)
-			if ok, _ := pub["success"].(bool); ok && deliveringTools[fc.Name] {
+			pub, attach, done := runToolCall(ctx, fc, p.ThoughtSignature, chatID, currentMsgID, userID, private, &usage)
+			extraParts = append(extraParts, attach...)
+			if done {
 				delivered = true
 			}
-
-			saveToolCallHistory(ctx, chatID, currentMsgID, fc.Name, fc.Args, pub, p.ThoughtSignature)
 
 			if fc.Name == "get_latest_data" {
 				if u, ok := pub["sources_url"].(string); ok {
 					sourcesURL = u
 				}
 				delete(pub, "sources_url")
-			}
-
-			if resultJSON, err := json.MarshalIndent(pub, "", "  "); err == nil {
-				logStr := string(resultJSON)
-				if len(logStr) > 2000 {
-					logStr = logStr[:2000] + "...(truncated)"
-				}
-				log.Printf("[AiChat] Function response for %s:\n%s", fc.Name, logStr)
 			}
 
 			functionResponses = append(functionResponses, &genai.Part{
@@ -954,15 +798,13 @@ func processWithFunctionCalling(ctx context.Context, contents []*genai.Content, 
 			})
 		}
 
-		contents = append(contents, &genai.Content{
-			Role:  genai.RoleUser,
-			Parts: functionResponses,
-		})
+		responses := &genai.Content{Role: genai.RoleUser, Parts: functionResponses}
+		contents = append(contents, responses)
+		tl.add(responses)
 		if len(extraParts) > 0 {
-			contents = append(contents, &genai.Content{
-				Role:  genai.RoleUser,
-				Parts: extraParts,
-			})
+			extra := &genai.Content{Role: genai.RoleUser, Parts: extraParts}
+			contents = append(contents, extra)
+			tl.add(extra)
 		}
 	}
 
@@ -975,6 +817,32 @@ func processWithFunctionCalling(ctx context.Context, contents []*genai.Content, 
 		out = fmt.Sprintf("😮‍💨 ran out of steps mid-task (used: `%s`). reply \"continue\" and i'll pick it up.", strings.Join(dedupe(toolsUsed), "`, `"))
 	}
 	return out, sourcesURL, usage, nil
+}
+
+// runToolCall executes one tool call, records it in tool_history and returns
+// the model-visible result, any files to attach, and whether the tool itself
+// put something in front of the user.
+func runToolCall(ctx context.Context, fc *genai.FunctionCall, sig []byte, chatID int64, msgID int32, userID int64, private bool, usage *usageAcc) (map[string]any, []*genai.Part, bool) {
+	result := executeFunctionCall(fc, chatID, msgID, userID, private)
+	attach, _ := result["_attach"].([]*genai.Part)
+	if um, ok := result["_usage"].(*genai.GenerateContentResponseUsageMetadata); ok {
+		usage.add(um)
+		usage.ImageCalls++
+	}
+	pub := publicToolResult(result)
+	ok, _ := pub["success"].(bool)
+	delivered := ok && deliveringTools[fc.Name]
+
+	saveToolCallHistory(ctx, chatID, msgID, fc.Name, fc.Args, pub, sig)
+
+	if resultJSON, err := json.MarshalIndent(pub, "", "  "); err == nil {
+		logStr := string(resultJSON)
+		if len(logStr) > 2000 {
+			logStr = logStr[:2000] + "...(truncated)"
+		}
+		log.Printf("[AiChat] Function response for %s:\n%s", fc.Name, logStr)
+	}
+	return pub, attach, delivered
 }
 
 func dedupe(in []string) []string {

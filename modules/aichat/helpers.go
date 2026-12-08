@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -105,25 +106,32 @@ func getSenderFromMessage(msg *telegram.NewMessage) string {
 }
 
 func fetchTelegramHistory(chatID int64, currentMsgID int32, limit int) []telegram.NewMessage {
+	msgs, _, _ := fetchWindow(chatID, currentMsgID, currentMsgID-int32(limit+5))
+	if len(msgs) > limit {
+		msgs = msgs[len(msgs)-limit:]
+	}
+	return msgs
+}
+
+// fetchWindow loads the messages with ids in [firstID, currentMsgID), oldest
+// first, leaving out empty ones and commands. present holds every id Telegram
+// still has in that range, before filtering. complete is false when a fetch
+// failed, in which case a missing id does not mean the message was deleted.
+func fetchWindow(chatID int64, currentMsgID, firstID int32) (msgs []telegram.NewMessage, present map[int32]bool, complete bool) {
+	present = map[int32]bool{}
 	if botClient == nil {
-		return nil
+		return nil, present, false
+	}
+	if firstID < 1 {
+		firstID = 1
 	}
 
-	fetchCount := limit + 5
-	ids := make([]int32, 0, fetchCount)
-	for i := 1; i <= fetchCount; i++ {
-		msgID := currentMsgID - int32(i)
-		if msgID <= 0 {
-			break
-		}
-		ids = append(ids, msgID)
+	var ids []int32
+	for id := firstID; id < currentMsgID; id++ {
+		ids = append(ids, id)
 	}
-
-	if len(ids) == 0 {
-		return nil
-	}
-
-	var messages []telegram.NewMessage
+	complete = true
+	var fetched []telegram.NewMessage
 	for i := 0; i < len(ids); i += 200 {
 		end := i + 200
 		if end > len(ids) {
@@ -132,16 +140,19 @@ func fetchTelegramHistory(chatID int64, currentMsgID int32, limit int) []telegra
 		chunk, err := botClient.GetMessages(chatID, &telegram.SearchOption{IDs: ids[i:end]})
 		if err != nil {
 			log.Printf("[AiChat] GetMessages error in chunk: %v", err)
+			complete = false
 			continue
 		}
-		messages = append(messages, chunk...)
+		fetched = append(fetched, chunk...)
 	}
+	// Order by id so the window reads the same on every request.
+	sort.Slice(fetched, func(i, j int) bool { return fetched[i].ID < fetched[j].ID })
 
-	var result []telegram.NewMessage
-	for _, msg := range messages {
-		if msg.ID == currentMsgID {
+	for _, msg := range fetched {
+		if msg.ID >= currentMsgID || msg.ID < firstID || present[msg.ID] {
 			continue
 		}
+		present[msg.ID] = true
 
 		text := msg.Text()
 		if text == "" && msg.Media() == nil {
@@ -150,18 +161,9 @@ func fetchTelegramHistory(chatID int64, currentMsgID int32, limit int) []telegra
 		if strings.HasPrefix(text, "/") && !strings.HasPrefix(text, "/ask") && !strings.HasPrefix(text, "/grok") {
 			continue
 		}
-
-		result = append(result, msg)
-		if len(result) >= limit {
-			break
-		}
+		msgs = append(msgs, msg)
 	}
-
-	for i, j := 0, len(result)-1; i < j; i, j = i+1, j-1 {
-		result[i], result[j] = result[j], result[i]
-	}
-
-	return result
+	return msgs, present, complete
 }
 
 func getMessageWithMedia(chatID int64, msgID int32) (*ChatMessage, []*genai.Part) {

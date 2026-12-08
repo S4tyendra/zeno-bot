@@ -11,12 +11,12 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/amarnathcjd/gogram/telegram"
 
-	"zeno/connectors"
 	"zeno/db"
 	"zeno/modules/aichat"
 )
@@ -26,7 +26,8 @@ var (
 	webhookToken = strings.TrimSpace(os.Getenv("GROK_WEBHOOK_TOKEN"))
 	replyBase    = strings.TrimRight(envOr("ARTIFACT_BASE_URL", "https://zeno-artifacts.devh.in"), "/")
 
-	fileLinkTTL = time.Hour
+	// Files go to the bot's GCS bucket, which drops objects after a day.
+	fileLinkTTL = 24 * time.Hour
 	botClient   *telegram.Client
 )
 
@@ -39,6 +40,8 @@ const (
 func isGrokStatus(text string) bool {
 	return strings.HasPrefix(text, "🤖 Asking Grok") || strings.HasPrefix(text, "🤖 Grok is working") || strings.HasPrefix(text, "❌ Grok webhook")
 }
+
+func configured() bool { return webhookURL != "" && webhookToken != "" }
 
 func envOr(k, def string) string {
 	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
@@ -57,9 +60,15 @@ func Register(client *telegram.Client) {
 		if !aichat.FilterAllowed(m) {
 			return nil
 		}
-		go handleGrok(m)
+		go ask(m, strings.TrimSpace(m.Args()), nil)
 		return nil
 	})
+	if configured() {
+		// Grok is one of the backends offered under every question, and the
+		// engine behind the web_search tool of the others.
+		aichat.RegisterProvider(aichat.ProviderGrok, ask)
+		aichat.WebSearch = searchWeb
+	}
 	http.HandleFunc(replyPath, handleReply)
 	http.HandleFunc(replyPath+"/", handleReply)
 }
@@ -90,24 +99,45 @@ type outRequest struct {
 	HistoryNote string                `json:"history_note,omitempty"`
 }
 
-func handleGrok(m *telegram.NewMessage) {
+// ask sends m to Grok. status is the bot message to turn into the reply; nil
+// means reply with a new one.
+func ask(m *telegram.NewMessage, prompt string, status *telegram.NewMessage) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
-	if webhookURL == "" || webhookToken == "" {
-		m.Reply("Grok is not configured: set GROK_WEBHOOK_URL and GROK_WEBHOOK_TOKEN.")
+	say := func(text string, opts ...*telegram.SendOptions) {
+		if status != nil {
+			status.Edit(text, opts...)
+			return
+		}
+		m.Reply(text, opts...)
+	}
+	if !configured() {
+		say("Grok is not configured: set GROK_WEBHOOK_URL and GROK_WEBHOOK_TOKEN.")
 		return
 	}
-	prompt := strings.TrimSpace(m.Args())
 	var context_ string
 	var files []outFile
 	var replied *aichat.HistoryEntry
 	users := map[int64]string{m.SenderID(): aichat.EntryFor(m).User}
 
-	// Files on the /grok message itself are named only.
-	if name, _ := mediaName(m); name != "" {
-		files = append(files, outFile{Name: name, Note: "attached to the command message; contents not sent"})
+	share := func(msg *telegram.NewMessage) {
+		name, mime := mediaName(msg)
+		if name == "" {
+			return
+		}
+		f := outFile{Name: name, MimeType: mime}
+		link, err := uploadFile(ctx, msg, name, mime)
+		if err != nil {
+			log.Printf("[Grok] share %s: %v", name, err)
+			f.Note = "could not share file: " + err.Error()
+		} else {
+			f.URL = link
+			f.ExpiresAt = time.Now().Add(fileLinkTTL).UTC().Format(time.RFC3339)
+		}
+		files = append(files, f)
 	}
+	share(m)
 
 	if m.ReplyToMsgID() != 0 {
 		if r, err := m.GetReplyMessage(); err == nil && r != nil {
@@ -117,32 +147,25 @@ func handleGrok(m *telegram.NewMessage) {
 			if e.Role == "user" && e.UserID != 0 {
 				users[e.UserID] = e.User
 			}
-			if name, mime := mediaName(r); name != "" {
-				f := outFile{Name: name, MimeType: mime}
-				link, err := uploadReplied(ctx, m.SenderID(), r, name)
-				if err != nil {
-					f.Note = "could not share file: " + err.Error()
-					m.Reply("Could not upload the replied file to your S3 (" + err.Error() + "). Sending the file name only.")
-				} else {
-					f.URL = link
-					f.ExpiresAt = time.Now().Add(fileLinkTTL).UTC().Format(time.RFC3339)
-				}
-				files = append(files, f)
-			}
+			share(r)
 		}
 	}
 
 	if prompt == "" && context_ == "" && len(files) == 0 {
-		m.Reply("Usage: `/grok <prompt>`, or reply to a message/file with `/grok <prompt>`.", &telegram.SendOptions{ParseMode: "Markdown"})
+		say("Usage: `/grok <prompt>`, or reply to a message/file with `/grok <prompt>`.", &telegram.SendOptions{ParseMode: "Markdown"})
 		return
 	}
 
 	full := buildPrompt(prompt, context_, files)
 
-	status, err := m.Reply("🤖 Asking Grok…")
-	if err != nil {
-		log.Printf("[Grok] status reply failed: %v", err)
-		return
+	if status == nil {
+		var err error
+		if status, err = m.Reply("🤖 Asking Grok…"); err != nil {
+			log.Printf("[Grok] status reply failed: %v", err)
+			return
+		}
+	} else {
+		status.Edit("🤖 Asking Grok…")
 	}
 	id := fmt.Sprintf("%d-%d", m.ChatID(), status.ID)
 
@@ -210,9 +233,9 @@ func buildPrompt(prompt, ctxText string, files []outFile) string {
 		for _, f := range files {
 			switch {
 			case f.URL != "":
-				fmt.Fprintf(&b, "- %s — download and inspect it: %s (link expires in 1h)\n", f.Name, f.URL)
+				fmt.Fprintf(&b, "- %s — download and inspect it: %s (public link, expires within 24h)\n", f.Name, f.URL)
 			default:
-				fmt.Fprintf(&b, "- %s (not attached)\n", f.Name)
+				fmt.Fprintf(&b, "- %s (could not be shared)\n", f.Name)
 			}
 		}
 	}
@@ -261,22 +284,18 @@ func mediaName(m *telegram.NewMessage) (string, string) {
 	return "", ""
 }
 
-func uploadReplied(ctx context.Context, userID int64, r *telegram.NewMessage, name string) (string, error) {
-	if _, err := connectors.Load(ctx, userID); err != nil {
-		return "", err
-	}
+// uploadFile copies a message's file into the bot's GCS bucket and returns a
+// link that needs no credentials.
+func uploadFile(ctx context.Context, msg *telegram.NewMessage, name, mime string) (string, error) {
 	dir, err := os.MkdirTemp("", "grok-in-*")
 	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(dir)
-	local := connectors.SafeName(name)
-	if local == "" {
-		local = "file"
-	}
-	path, err := botClient.DownloadMedia(r.Message.Media, &telegram.DownloadOptions{FileName: dir + "/" + local})
+	path, err := botClient.DownloadMedia(msg.Message.Media, &telegram.DownloadOptions{FileName: filepath.Join(dir, "file")})
 	if err != nil {
 		return "", fmt.Errorf("download: %w", err)
 	}
-	return connectors.PutFileTemp(ctx, userID, path, name, fileLinkTTL)
+	prefix := fmt.Sprintf("grok/%d/%d", msg.ChatID(), msg.ID)
+	return aichat.PublicUploadFile(ctx, prefix, name, mime, path, fileLinkTTL)
 }

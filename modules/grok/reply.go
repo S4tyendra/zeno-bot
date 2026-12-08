@@ -21,6 +21,7 @@ import (
 
 	"zeno/connectors"
 	"zeno/db"
+	"zeno/modules/aichat"
 )
 
 const (
@@ -158,6 +159,10 @@ func handleReply(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(text) == "" && len(files) == 0 {
 		fail(w, http.StatusBadRequest, "nothing to send: give reply and/or files")
+		return
+	}
+	if deliverSearch(id, text, files) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
 		return
 	}
 	t, err := lookup(r.Context(), id)
@@ -306,22 +311,6 @@ func cleanName(name string, idx int) string {
 	return n
 }
 
-func isVisual(name string) bool {
-	switch strings.ToLower(filepath.Ext(name)) {
-	case ".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".mov", ".webm":
-		return true
-	}
-	return false
-}
-
-func isPhoto(name string) bool {
-	switch strings.ToLower(filepath.Ext(name)) {
-	case ".jpg", ".jpeg", ".png", ".webp":
-		return true
-	}
-	return false
-}
-
 // chunks splits text into Telegram-sized pieces on line boundaries where possible.
 func chunks(s string, n int) []string {
 	r := []rune(strings.TrimSpace(s))
@@ -380,9 +369,11 @@ func deliver(t target, text string, files []localFile) (int, error) {
 	md := &telegram.SendOptions{ParseMode: "Markdown"}
 
 	// One file and a short reply: put the file on the status message itself.
+	// Files always go out as documents; images and videos get a button that
+	// re-sends them as normal media.
 	if len(files) == 1 && utf8.RuneCountInString(text) <= maxCaption && !t.replied {
 		f := files[0]
-		opts := &telegram.SendOptions{ParseMode: "Markdown", Media: f.path, FileName: f.name, ForceDocument: !isVisual(f.name)}
+		opts := &telegram.SendOptions{ParseMode: "Markdown", Media: f.path, FileName: f.name, ForceDocument: true, ReplyMarkup: aichat.MediaButton(f.name)}
 		if _, err := botClient.EditMessage(t.chatID, t.msgID, text, opts); err == nil {
 			return 1, nil
 		} else {
@@ -409,30 +400,22 @@ func deliver(t target, text string, files []localFile) (int, error) {
 }
 
 func sendFiles(t target, files []localFile) (int, error) {
-	if len(files) == 1 {
-		f := files[0]
-		_, err := botClient.SendMedia(t.chatID, f.path, &telegram.MediaOptions{ReplyID: t.msgID, FileName: f.name, ForceDocument: !isVisual(f.name)})
-		if err != nil {
-			return 0, err
-		}
-		return 1, nil
-	}
-
-	allPhotos := true
+	visual := false
 	for _, f := range files {
-		if !isPhoto(f.name) {
-			allPhotos = false
+		if aichat.MediaButton(f.name) != nil {
+			visual = true
 		}
 	}
 	sent := 0
+	// An album cannot carry buttons, so only files that need none are grouped.
 	for i := 0; i < len(files); i += 10 {
 		end := min(i+10, len(files))
-		paths := make([]string, 0, end-i)
-		for _, f := range files[i:end] {
-			paths = append(paths, f.path)
-		}
-		if len(paths) > 1 {
-			msgs, err := botClient.SendAlbum(t.chatID, paths, &telegram.MediaOptions{ReplyID: t.msgID, ForceDocument: !allPhotos})
+		if !visual && end-i > 1 {
+			paths := make([]string, 0, end-i)
+			for _, f := range files[i:end] {
+				paths = append(paths, f.path)
+			}
+			msgs, err := botClient.SendAlbum(t.chatID, paths, &telegram.MediaOptions{ReplyID: t.msgID, ForceDocument: true})
 			if err == nil {
 				sent += len(msgs)
 				continue
@@ -440,7 +423,7 @@ func sendFiles(t target, files []localFile) (int, error) {
 			log.Printf("[Grok] album failed, sending one by one: %v", err)
 		}
 		for _, f := range files[i:end] {
-			if _, err := botClient.SendMedia(t.chatID, f.path, &telegram.MediaOptions{ReplyID: t.msgID, FileName: f.name, ForceDocument: !isVisual(f.name)}); err != nil {
+			if _, err := aichat.SendDocument(t.chatID, f.path, &telegram.MediaOptions{ReplyID: t.msgID, FileName: f.name}); err != nil {
 				return sent, err
 			}
 			sent++

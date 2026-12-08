@@ -35,6 +35,9 @@ var (
 	PerplexityJWT           string
 	ExchangeRateAPIKey      string
 	LogChannel              int64
+	SubqAPIKey              string
+	SubqBaseURL             string
+	SubqModel               string
 )
 
 func Load() {
@@ -136,6 +139,16 @@ func Load() {
 	TelegraphAccessToken = os.Getenv("TELEGRAPH_ACCESS_TOKEN")
 	PerplexityJWT = os.Getenv("PERPLEXITY_JWT")
 	ExchangeRateAPIKey = os.Getenv("EXCHANGERATE_API_KEY")
+
+	SubqAPIKey = strings.TrimSpace(os.Getenv("SUBQ_API_KEY"))
+	SubqBaseURL = strings.TrimSpace(os.Getenv("SUBQ_BASE_URL"))
+	if SubqBaseURL == "" {
+		SubqBaseURL = "https://api.subq.ai/v1/chat/completions"
+	}
+	SubqModel = strings.TrimSpace(os.Getenv("SUBQ_MODEL"))
+	if SubqModel == "" {
+		SubqModel = "subq-savant-latest"
+	}
 
 	if s := strings.TrimSpace(os.Getenv("LOG_CHANNEL")); s != "" {
 		LogChannel, _ = strconv.ParseInt(s, 10, 64)

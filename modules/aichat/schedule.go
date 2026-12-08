@@ -10,6 +10,7 @@ import (
 	"github.com/amarnathcjd/gogram/telegram"
 	"github.com/google/uuid"
 
+	"zeno/connectors"
 	"zeno/db"
 )
 
@@ -512,11 +513,16 @@ func xmlEscape(s string) string {
 	).Replace(s)
 }
 
-// knownChatsBlock lists recent chat names and ids for the system prompt so a
-// name like "devchat" can be matched to a chat id without asking.
-func knownChatsBlock() string {
+type knownPeer struct {
+	ID    int64
+	Title string
+	Kind  string
+}
+
+// knownPeers returns recent chats, groups before users, most recently active first.
+func knownPeers() []knownPeer {
 	if db.Pool == nil {
-		return ""
+		return nil
 	}
 	rows, err := db.Pool.Query(context.Background(), `
 		SELECT chat_id, title, kind
@@ -524,28 +530,49 @@ func knownChatsBlock() string {
 		ORDER BY CASE WHEN kind = 'user' THEN 1 ELSE 0 END, updated_at DESC
 		LIMIT 120`)
 	if err != nil {
-		return ""
+		return nil
 	}
 	defer rows.Close()
-
-	var b strings.Builder
-	n := 0
+	var out []knownPeer
 	for rows.Next() {
-		var id int64
-		var title, kind string
-		if err := rows.Scan(&id, &title, &kind); err != nil {
-			continue
+		var p knownPeer
+		if err := rows.Scan(&p.ID, &p.Title, &p.Kind); err == nil {
+			out = append(out, p)
 		}
-		if n == 0 {
-			b.WriteString("\n\n<known_chats>\n")
-			b.WriteString("Recent chats you can message or read. When the user names a chat (devchat, \"the memes group\"), pick the matching id from this list yourself. Match loosely on the name. Groups are listed before users, most recently active first. If two names are close, use the earlier one. Do not ask for the id when a name matches.\n")
-		}
-		fmt.Fprintf(&b, "<peer id=\"%d\" kind=%q>%s</peer>\n", id, kind, xmlEscape(title))
-		n++
 	}
-	if n == 0 {
+	return out
+}
+
+const knownChatsIntro = "Recent chats you can message or read. When the user names a chat (devchat, \"the memes group\"), pick the matching id from this list yourself. Match loosely on the name. Groups are listed before users, most recently active first. If two names are close, use the earlier one. Do not ask for the id when a name matches.\n"
+
+// renderKnownChats formats peers as a <known_chats> block so a name like
+// "devchat" can be matched to a chat id without asking.
+func renderKnownChats(peers []knownPeer, intro string) string {
+	if len(peers) == 0 {
 		return ""
+	}
+	var b strings.Builder
+	b.WriteString("<known_chats>\n")
+	b.WriteString(intro)
+	for _, p := range peers {
+		fmt.Fprintf(&b, "<peer id=\"%d\" kind=%q>%s</peer>\n", p.ID, p.Kind, xmlEscape(p.Title))
 	}
 	b.WriteString("</known_chats>")
 	return b.String()
+}
+
+// contextBlocks is everything about the chat and user that used to sit in the
+// system prompt, as one piece of text for the conversation.
+func contextBlocks(private bool, chatID, userID int64) string {
+	var parts []string
+	if s := renderKnownChats(knownPeers(), knownChatsIntro); s != "" {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(connectors.PromptNote(userID)); s != "" {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(browserStateNote(private, chatID, userID)); s != "" {
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, "\n\n")
 }

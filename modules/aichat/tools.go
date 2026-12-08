@@ -96,14 +96,26 @@ func init() {
 		"required": ["query"]
 	}`), &getLatestDataParams)
 
+	var webSearchParams genai.Schema
+	json.Unmarshal([]byte(`{
+		"type": "object",
+		"properties": {
+			"query": {
+				"type": "string",
+				"description": "What to find out, as one full question. Add dates, names, or the region when they matter."
+			}
+		},
+		"required": ["query"]
+	}`), &webSearchParams)
+
 	var memoryManagerParams genai.Schema
 	json.Unmarshal([]byte(`{
 		"type": "object",
 		"properties": {
 			"action": {
 				"type": "string",
-				"enum": ["add", "edit", "delete"],
-				"description": "Action to perform on memory"
+				"enum": ["list", "add", "edit", "delete"],
+				"description": "list returns the user's current memories. add, edit and delete change them."
 			},
 			"userid": {
 				"type": "string",
@@ -348,8 +360,13 @@ func init() {
 				// 	Parameters:  &getLatestDataParams,
 				// },
 				{
+					Name:        "web_search",
+					Description: "Search the live web. A research agent runs the searches and returns a summary plus numbered results with URLs. Takes 20 seconds to 2 minutes. Use it for anything current or anything you would otherwise guess.",
+					Parameters:  &webSearchParams,
+				},
+				{
 					Name:        "memory_manager",
-					Description: "Add, edit, or delete persistent memories about user preferences, behaviors, or facts.",
+					Description: "List, add, edit, or delete persistent memories about user preferences, behaviors, or facts. list is the way to read the current memories of a user.",
 					Parameters:  &memoryManagerParams,
 				},
 				{
@@ -432,6 +449,8 @@ func executeFunctionCall(fc *genai.FunctionCall, chatID int64, replyToMsgID int3
 		return executePublishArtifact(fc.Args)
 	// case "get_latest_data":
 	// 	return executeGetLatestData(fc.Args)
+	case "web_search":
+		return executeWebSearch(fc.Args, chatID)
 	case "memory_manager":
 		return executeMemoryManager(fc.Args)
 	case "file_actions":
@@ -574,12 +593,11 @@ func executeSendFile(args map[string]any, chatID int64, replyToMsgID int32) map[
 
 	log.Printf("[AiChat] Sending file %s to chat %d with caption %q", filePath, chatID, caption)
 
-	_, err := botClient.SendMedia(chatID, filePath, &telegram.MediaOptions{
+	_, err := SendDocument(chatID, filePath, &telegram.MediaOptions{
 		ReplyTo: &telegram.InputReplyToMessage{
 			ReplyToMsgID: replyToMsgID,
 		},
-		Caption:       caption,
-		ForceDocument: true,
+		Caption: caption,
 	})
 
 	if err != nil {
@@ -894,6 +912,17 @@ func executeMemoryManager(args map[string]any) map[string]any {
 	defer cancel()
 
 	switch action {
+	case "list":
+		mems, err := getMemoriesForUsers(ctx, []int64{userID})
+		if err != nil {
+			return map[string]any{"success": false, "error": err.Error()}
+		}
+		list := []map[string]any{}
+		for _, mem := range mems[userID] {
+			list = append(list, map[string]any{"index": mem.Index, "text": mem.Text})
+		}
+		return map[string]any{"success": true, "userid": userIDStr, "memories": list}
+
 	case "add":
 		if text == "" {
 			return map[string]any{"success": false, "error": "text is required to add memory"}

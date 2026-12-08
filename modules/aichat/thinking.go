@@ -2,8 +2,10 @@ package aichat
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -288,15 +290,83 @@ func (t *thoughtStreamer) flush() {
 	t.last = time.Now()
 }
 
+// statusGap is the least time between two status edits of one message.
+// Telegram flood-limits edits, and a turn that burns through its tool steps
+// in a few seconds used to get its final reply rejected because of them.
+const statusGap = 2500 * time.Millisecond
+
+var (
+	statusMu   sync.Mutex
+	statusLast = map[string]time.Time{}
+	floodWait  = regexp.MustCompile(`FLOOD_WAIT[^0-9]*?(\d+) seconds`)
+)
+
+// statusAllowed reports whether msg may take another progress edit now.
+func statusAllowed(msg *telegram.NewMessage) bool {
+	key := fmt.Sprintf("%d:%d", msg.ChatID(), msg.ID)
+	statusMu.Lock()
+	defer statusMu.Unlock()
+	now := time.Now()
+	if now.Sub(statusLast[key]) < statusGap {
+		return false
+	}
+	if len(statusLast) > 500 {
+		for k, at := range statusLast {
+			if now.Sub(at) > time.Minute {
+				delete(statusLast, k)
+			}
+		}
+	}
+	statusLast[key] = now
+	return true
+}
+
+// editStatus shows progress on the placeholder. Progress is disposable: an
+// update that comes too soon after the last one is dropped.
 func editStatus(msg *telegram.NewMessage, text string) {
-	if msg == nil || text == "" {
+	if msg == nil || text == "" || !statusAllowed(msg) {
 		return
 	}
 	if _, err := msg.Edit(text, &telegram.SendOptions{ParseMode: "Markdown"}); err != nil {
+		if strings.Contains(err.Error(), "MESSAGE_NOT_MODIFIED") || strings.Contains(err.Error(), "FLOOD_WAIT") {
+			return
+		}
 		if _, err2 := msg.Edit(text); err2 != nil {
 			log.Printf("[AiChat] status edit failed: %v / %v", err, err2)
 		}
 	}
+}
+
+// editFinal writes the message a turn ends on: the reply, or the error. It is
+// never dropped. When Telegram asks us to wait, it waits and tries again, and
+// it falls back to plain text if the markdown does not parse.
+func editFinal(msg *telegram.NewMessage, text string) error {
+	if msg == nil || text == "" {
+		return nil
+	}
+	opts := &telegram.SendOptions{ParseMode: "Markdown"}
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		if _, err = msg.Edit(text, opts); err == nil || strings.Contains(err.Error(), "MESSAGE_NOT_MODIFIED") {
+			return nil
+		}
+		if m := floodWait.FindStringSubmatch(err.Error()); m != nil {
+			secs, _ := strconv.Atoi(m[1])
+			if secs > 60 {
+				secs = 60
+			}
+			log.Printf("[AiChat] final edit flood-limited, waiting %ds", secs+1)
+			time.Sleep(time.Duration(secs+1) * time.Second)
+			continue
+		}
+		if opts.ParseMode == "" {
+			break
+		}
+		log.Printf("[AiChat] final edit failed as markdown (%v), retrying raw", err)
+		opts = &telegram.SendOptions{}
+	}
+	log.Printf("[AiChat] final edit failed: %v", err)
+	return err
 }
 
 type progress struct {
@@ -317,7 +387,10 @@ func (p *progress) step(label string) {
 		return
 	}
 	p.lastText = text
-	if _, err := p.msg.Edit(text); err != nil {
+	if !statusAllowed(p.msg) {
+		return
+	}
+	if _, err := p.msg.Edit(text); err != nil && !strings.Contains(err.Error(), "FLOOD_WAIT") {
 		log.Printf("[AiChat] progress edit failed: %v", err)
 	}
 }
