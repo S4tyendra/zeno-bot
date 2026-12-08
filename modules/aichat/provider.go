@@ -132,7 +132,8 @@ func handlePick(cb *telegram.CallbackQuery) error {
 		cb.Answer("The original message is gone.", &telegram.CallbackOptions{Alert: true})
 		return nil
 	}
-	if orig.SenderID() != cb.GetSenderID() {
+	// The asker picks; the admin (s4tyendra) can override and pick for anyone.
+	if orig.SenderID() != cb.GetSenderID() && cb.GetSenderID() != adminUserID {
 		cb.Answer("Only the person who asked can pick.", &telegram.CallbackOptions{Alert: true})
 		return nil
 	}
