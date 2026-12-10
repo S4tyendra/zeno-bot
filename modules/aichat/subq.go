@@ -31,12 +31,22 @@ const (
 const subqPromptNote = `
 
 ## This backend
-You are running on the Subq model, not Gemini. Images are attached inline. PDFs, audio and video are not: to work with one, pull it into the sandbox (copylink or ytdlp give a link, run_code can fetch it) and process it there. Text files arrive as text.`
+You are running on the %s model, not Gemini. Images are attached inline. PDFs, audio and video are not: to work with one, pull it into the sandbox (copylink or ytdlp give a link, run_code can fetch it) and process it there. Text files arrive as text.`
+
+// oaBackend is one OpenAI-compatible endpoint. Subq is the original; the
+// temporary Azure Foundry models (foundry.go) are others.
+type oaBackend struct {
+	Key, Label, URL, APIKey, Model string
+}
+
+func subqBackend() *oaBackend {
+	return &oaBackend{Key: ProviderSubq, Label: "Subq", URL: config.SubqBaseURL, APIKey: config.SubqAPIKey, Model: config.SubqModel}
+}
 
 var (
 	subqHTTP      = &http.Client{Timeout: 5 * time.Minute}
 	subqRetryGaps = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second}
-	errSubqEmpty  = errors.New("subq returned an empty response")
+	errSubqEmpty  = errors.New("model returned an empty response")
 )
 
 type oaFunction struct {
@@ -252,14 +262,14 @@ func subqRetryable(status int) bool {
 }
 
 // subqCall sends one request body, retrying transient failures.
-func subqCall(ctx context.Context, body []byte, status func(string)) (*oaResponse, error) {
+func subqCall(ctx context.Context, be *oaBackend, body []byte, status func(string)) (*oaResponse, error) {
 	var last error
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			gap := subqRetryGaps[attempt-1]
-			log.Printf("[Subq] retry %d in %s: %v", attempt, gap, last)
+			log.Printf("[%s] retry %d in %s: %v", be.Label, attempt, gap, last)
 			if status != nil {
-				status(fmt.Sprintf("⏳ Subq failed. Retry %d/%d in %s…", attempt, len(subqRetryGaps), gap))
+				status(fmt.Sprintf("⏳ %s failed. Retry %d/%d in %s…", be.Label, attempt, len(subqRetryGaps), gap))
 			}
 			select {
 			case <-time.After(gap):
@@ -267,7 +277,7 @@ func subqCall(ctx context.Context, body []byte, status func(string)) (*oaRespons
 				return nil, ctx.Err()
 			}
 		}
-		out, code, err := subqOnce(ctx, body)
+		out, code, err := subqOnce(ctx, be, body)
 		if err == nil {
 			return out, nil
 		}
@@ -278,12 +288,12 @@ func subqCall(ctx context.Context, body []byte, status func(string)) (*oaRespons
 	}
 }
 
-func subqOnce(ctx context.Context, body []byte) (*oaResponse, int, error) {
-	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, config.SubqBaseURL, bytes.NewReader(body))
+func subqOnce(ctx context.Context, be *oaBackend, body []byte) (*oaResponse, int, error) {
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, be.URL, bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, err
 	}
-	hreq.Header.Set("Authorization", "Bearer "+config.SubqAPIKey)
+	hreq.Header.Set("Authorization", "Bearer "+be.APIKey)
 	hreq.Header.Set("Content-Type", "application/json")
 	resp, err := subqHTTP.Do(hreq)
 	if err != nil {
@@ -301,26 +311,31 @@ func subqOnce(ctx context.Context, body []byte) (*oaResponse, int, error) {
 		if jerr == nil && out.Error != nil && out.Error.Message != "" {
 			msg = out.Error.Message
 		}
-		return nil, resp.StatusCode, fmt.Errorf("subq %d: %s", resp.StatusCode, msg)
+		return nil, resp.StatusCode, fmt.Errorf("%s %d: %s", strings.ToLower(be.Label), resp.StatusCode, msg)
 	}
 	if jerr != nil {
-		return nil, 0, fmt.Errorf("subq: bad response: %w", jerr)
+		return nil, 0, fmt.Errorf("%s: bad response: %w", strings.ToLower(be.Label), jerr)
 	}
 	if len(out.Choices) == 0 {
-		return nil, 0, errors.New("subq: no choices in response")
+		return nil, 0, fmt.Errorf("%s: no choices in response", strings.ToLower(be.Label))
 	}
 	return &out, resp.StatusCode, nil
 }
 
 // runSubqTurn answers m with Subq, editing placeholder into the reply.
 func runSubqTurn(m *telegram.NewMessage, query, followUp string, placeholder *telegram.NewMessage) error {
+	return runOATurn(subqBackend(), m, query, followUp, placeholder)
+}
+
+// runOATurn answers m with the given OpenAI-compatible backend.
+func runOATurn(be *oaBackend, m *telegram.NewMessage, query, followUp string, placeholder *telegram.NewMessage) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
 	defer cancel()
 
 	prog := newProgress(placeholder)
-	contents, tr, err := buildDynamicTurns(ctx, m, query, ProviderSubq, prog)
+	contents, tr, err := buildDynamicTurns(ctx, m, query, be.Key, prog)
 	if err != nil {
-		log.Printf("[Subq] Failed to build turns: %v", err)
+		log.Printf("[%s] Failed to build turns: %v", be.Label, err)
 		editFinal(placeholder, "❌ Couldn't load chat context.")
 		return nil
 	}
@@ -334,12 +349,12 @@ func runSubqTurn(m *telegram.NewMessage, query, followUp string, placeholder *te
 	prog.step("Thinking")
 
 	start := time.Now()
-	text, usage, err := subqLoop(ctx, contents, tr, tl, m.ChatID(), m.ID, placeholder, m.SenderID(), m.IsPrivate())
+	text, usage, err := subqLoop(ctx, be, contents, tr, tl, m.ChatID(), m.ID, placeholder, m.SenderID(), m.IsPrivate())
 	usage.Elapsed = time.Since(start)
 	go postAIUsageLog(m, query, usage, err)
 	if err != nil {
-		log.Printf("[Subq] error: %v", err)
-		editFinal(placeholder, fmt.Sprintf("❌ Subq failed: `%s`", truncateString(err.Error(), 180)))
+		log.Printf("[%s] error: %v", be.Label, err)
+		editFinal(placeholder, fmt.Sprintf("❌ %s failed: `%s`", be.Label, truncateString(err.Error(), 180)))
 		return nil
 	}
 	if strings.TrimSpace(text) == "" {
@@ -353,14 +368,14 @@ func runSubqTurn(m *telegram.NewMessage, query, followUp string, placeholder *te
 // subqLoop runs the tool loop. Each step is recorded as Gemini-shaped content
 // in tl and sent through the same converter as the history, so what the next
 // request rebuilds from the transcript matches what was sent here byte for byte.
-func subqLoop(ctx context.Context, contents []*genai.Content, tr *transcript, tl *turnLog, chatID int64, msgID int32, placeholder *telegram.NewMessage, userID int64, private bool) (string, usageAcc, error) {
-	usage := usageAcc{Model: config.SubqModel}
+func subqLoop(ctx context.Context, be *oaBackend, contents []*genai.Content, tr *transcript, tl *turnLog, chatID int64, msgID int32, placeholder *telegram.NewMessage, userID int64, private bool) (string, usageAcc, error) {
+	usage := usageAcc{Model: be.Model}
 
 	beginBrowserTurn(private, chatID, userID)
 	defer endBrowserTurn(private, chatID, userID)
 
 	conv := &subqConv{ctx: ctx, t: tr}
-	messages := []oaMessage{{Role: "system", Content: SYSTEM_PROMPT + subqPromptNote}}
+	messages := []oaMessage{{Role: "system", Content: SYSTEM_PROMPT + fmt.Sprintf(subqPromptNote, be.Label)}}
 	for _, c := range contents {
 		messages = append(messages, conv.convert(c)...)
 	}
@@ -368,7 +383,7 @@ func subqLoop(ctx context.Context, contents []*genai.Content, tr *transcript, tl
 		tl.add(c)
 		messages = append(messages, conv.convert(c)...)
 	}
-	req := &oaRequest{Model: config.SubqModel, Tools: subqTools()}
+	req := &oaRequest{Model: be.Model, Tools: subqTools()}
 
 	status := func(s string) { editStatus(placeholder, s) }
 	var final strings.Builder
@@ -385,8 +400,8 @@ func subqLoop(ctx context.Context, contents []*genai.Content, tr *transcript, tl
 		if err != nil {
 			return "", usage, err
 		}
-		log.Printf("[Subq] iteration %d, messages=%d model=%s %s", i+1, len(req.Messages), req.Model, tr.prefixReport(req.Messages, body))
-		resp, err := subqCall(ctx, body, status)
+		log.Printf("[%s] iteration %d, messages=%d model=%s %s", be.Label, i+1, len(req.Messages), req.Model, tr.prefixReport(req.Messages, body))
+		resp, err := subqCall(ctx, be, body, status)
 		if err != nil {
 			if final.Len() > 0 || delivered {
 				break
@@ -394,7 +409,7 @@ func subqLoop(ctx context.Context, contents []*genai.Content, tr *transcript, tl
 			return "", usage, err
 		}
 		u := resp.Usage
-		log.Printf("[Subq] usage: prompt=%d cached=%d", u.PromptTokens, u.PromptTokensDetails.CachedTokens)
+		log.Printf("[%s] usage: prompt=%d cached=%d", be.Label, u.PromptTokens, u.PromptTokensDetails.CachedTokens)
 		usage.add(&genai.GenerateContentResponseUsageMetadata{
 			PromptTokenCount:        u.PromptTokens,
 			CachedContentTokenCount: u.PromptTokensDetails.CachedTokens,
@@ -462,7 +477,7 @@ func subqLoop(ctx context.Context, contents []*genai.Content, tr *transcript, tl
 			toolsUsed = append(toolsUsed, c.fc.Name)
 			pub := map[string]any{"success": false, "error": c.bad}
 			if c.bad == "" {
-				log.Printf("[Subq] Function call: %s with args: %v", c.fc.Name, c.fc.Args)
+				log.Printf("[%s] Function call: %s with args: %v", be.Label, c.fc.Name, c.fc.Args)
 				var attach []*genai.Part
 				var done bool
 				pub, attach, done = runToolCall(ctx, c.fc, nil, chatID, msgID, userID, private, &usage)

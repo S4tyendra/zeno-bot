@@ -317,6 +317,9 @@ func runAITurn(m *telegram.NewMessage, query, followUp string) error {
 	if turnProvider(m.ChatID(), m.ID) == ProviderSubq {
 		return runSubqTurn(m, query, followUp, placeholder)
 	}
+	if be := foundryBackend(turnProvider(m.ChatID(), m.ID)); be != nil { // foundry (temporary)
+		return runOATurn(be, m, query, followUp, placeholder)
+	}
 	return runGeminiTurn(m, query, followUp, placeholder)
 }
 
@@ -608,6 +611,8 @@ func isJunkBotMessage(text string) bool {
 	case strings.HasPrefix(t, "🤖 Asking Grok"), strings.HasPrefix(t, "🤖 Grok is working"), strings.HasPrefix(t, "❌ Grok webhook"), strings.HasPrefix(t, "📎 Grok sent files"):
 		return true
 	case strings.HasPrefix(t, "❌ Google failed"), strings.HasPrefix(t, "⏳ Google"):
+		return true
+	case foundryJunk(t): // foundry (temporary)
 		return true
 	case isStatusNoise(t):
 		return true

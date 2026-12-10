@@ -107,6 +107,9 @@ func transcriptFor(provider string, chatID int64, currentMsgID int32) *transcrip
 	// A cache belongs to one model, and Gemini's thought signatures are not
 	// valid on another, so a model switch starts a new transcript.
 	model := config.SubqModel
+	if fm := foundryModel(provider); fm != "" { // foundry (temporary)
+		model = fm
+	}
 	if provider == ProviderGemini {
 		model = db.GetRuntimeModel("default", config.DefaultModel)
 	}

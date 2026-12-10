@@ -56,6 +56,9 @@ func providerLabel(key string) string {
 	case ProviderSubq:
 		return "Subq"
 	}
+	if l := foundryLabel(key); l != "" { // foundry (temporary)
+		return l
+	}
 	return "Gemini"
 }
 
@@ -69,6 +72,7 @@ func availableProviders() []string {
 	if config.SubqAPIKey != "" {
 		out = append(out, ProviderSubq)
 	}
+	out = append(out, foundryProviders()...) // foundry (temporary)
 	return out
 }
 
@@ -147,7 +151,9 @@ func handlePick(cb *telegram.CallbackQuery) error {
 			run = func(m *telegram.NewMessage, q string, st *telegram.NewMessage) { runSubqTurn(m, q, "", st) }
 		}
 	default:
-		if v, ok := extraProviders.Load(key); ok {
+		if be := foundryBackend(key); be != nil { // foundry (temporary)
+			run = func(m *telegram.NewMessage, q string, st *telegram.NewMessage) { runOATurn(be, m, q, "", st) }
+		} else if v, ok := extraProviders.Load(key); ok {
 			run = v.(ProviderFunc)
 		}
 	}

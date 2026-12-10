@@ -150,6 +150,8 @@ func Load() {
 		SubqModel = "subq-savant-latest"
 	}
 
+	loadFoundry() // foundry (temporary), see foundry.go
+
 	if s := strings.TrimSpace(os.Getenv("LOG_CHANNEL")); s != "" {
 		LogChannel, _ = strconv.ParseInt(s, 10, 64)
 	}
