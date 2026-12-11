@@ -1,7 +1,6 @@
 package aichat
 
 import (
-	"context"
 	"fmt"
 	"log"
 	"regexp"
@@ -12,70 +11,9 @@ import (
 
 	"github.com/amarnathcjd/gogram/telegram"
 	"google.golang.org/genai"
-
-	"zeno/db"
-)
-
-const thinkingSettingKey = "thinking"
-
-type ThinkingPrefs struct {
-	Level  string `json:"level"`
-	Stream bool   `json:"stream"`
-}
-
-var (
-	thinkingMu    sync.Mutex
-	thinkingCache ThinkingPrefs
-	thinkingExp   time.Time
 )
 
 var headingLine = regexp.MustCompile(`^(?:#{1,3}\s+|\*\*)(.+?)(?:\*\*)?\s*$`)
-
-func LoadThinkingPrefs() ThinkingPrefs {
-	thinkingMu.Lock()
-	defer thinkingMu.Unlock()
-	if time.Now().Before(thinkingExp) {
-		return thinkingCache
-	}
-	var prefs ThinkingPrefs
-	if err := db.GetSetting(context.Background(), thinkingSettingKey, &prefs); err != nil {
-		thinkingCache = ThinkingPrefs{}
-	} else {
-		thinkingCache = prefs
-	}
-	thinkingExp = time.Now().Add(15 * time.Second)
-	return thinkingCache
-}
-
-func SaveThinkingLevel(level string) error {
-	level = normalizeLevelName(level)
-	if level == "" {
-		return errInvalidThinking
-	}
-	prefs := LoadThinkingPrefs()
-	prefs.Level = level
-	if err := db.SetSetting(context.Background(), thinkingSettingKey, prefs); err != nil {
-		return err
-	}
-	thinkingMu.Lock()
-	thinkingCache = prefs
-	thinkingExp = time.Now().Add(15 * time.Second)
-	thinkingMu.Unlock()
-	return nil
-}
-
-func SaveThinkStream(on bool) error {
-	prefs := LoadThinkingPrefs()
-	prefs.Stream = on
-	if err := db.SetSetting(context.Background(), thinkingSettingKey, prefs); err != nil {
-		return err
-	}
-	thinkingMu.Lock()
-	thinkingCache = prefs
-	thinkingExp = time.Now().Add(15 * time.Second)
-	thinkingMu.Unlock()
-	return nil
-}
 
 var errInvalidThinking = errString("invalid thinking level (use minimal, low, medium, high, max, off)")
 
@@ -268,26 +206,9 @@ func (t *thoughtStreamer) flush() {
 	if t == nil || !t.enabled || t.msg == nil {
 		return
 	}
-	heading, body := parseThoughtHeading(t.buf.String())
-	text := "💭 thinking..."
-	if heading != "" {
-		text = "💭 **" + heading + "**"
-		if body != "" {
-			runes := []rune(body)
-			if len(runes) > 400 {
-				body = string(runes[len(runes)-400:])
-			}
-			text += "\n" + body
-		}
-	} else if body := strings.TrimSpace(t.buf.String()); body != "" {
-		runes := []rune(body)
-		if len(runes) > 400 {
-			body = string(runes[len(runes)-400:])
-		}
-		text = "💭 " + body
+	if editStatusHTML(t.msg, renderThinkingHTML(t.buf.String())) {
+		t.last = time.Now()
 	}
-	editStatus(t.msg, text)
-	t.last = time.Now()
 }
 
 // statusGap is the least time between two status edits of one message.
@@ -335,6 +256,21 @@ func editStatus(msg *telegram.NewMessage, text string) {
 			log.Printf("[AiChat] status edit failed: %v / %v", err, err2)
 		}
 	}
+}
+
+// editStatusHTML is editStatus for text that is already Telegram HTML (the
+// thinking quote). It reports whether the edit was attempted.
+func editStatusHTML(msg *telegram.NewMessage, html string) bool {
+	if msg == nil || html == "" || !statusAllowed(msg) {
+		return false
+	}
+	if _, err := msg.Edit(html, &telegram.SendOptions{ParseMode: telegram.HTML}); err != nil {
+		if strings.Contains(err.Error(), "MESSAGE_NOT_MODIFIED") || strings.Contains(err.Error(), "FLOOD_WAIT") {
+			return true
+		}
+		log.Printf("[AiChat] thinking edit failed: %v", err)
+	}
+	return true
 }
 
 // editFinal writes the message a turn ends on: the reply, or the error. It is

@@ -55,10 +55,10 @@ func handleHelp(m *telegram.NewMessage) error {
 • /getmodel — current default / lite / image / highimage models
 • /setmodel <default|lite|image|highimage> <model_name>
   lite = fallback after the default model fails 3×
-• /getthinking — stored + effective thinking level, stream flag
-• /setthinking <minimal|low|medium|high|max|off>
-  max → high. off → minimal (or low if the model rejects minimal)
-• /thinkstream on|off — stream Gemini thought headings live
+• /getthinking — thinking level + stream flag for each model
+• /setthinking [model] <minimal|low|medium|high|max|off|default>
+  without a model it asks which one (Gemini, Subq, DeepSeek, Kimi, or all)
+• /thinkstream [model] on|off — stream thoughts live in a collapsed quote
 • /sudoers add|remove — this chat gets startup/shutdown broadcasts
 • /pin [silent] — reply to a message to pin it
 • /unpin — reply to a pinned message to unpin it
@@ -74,6 +74,7 @@ func handleHelp(m *telegram.NewMessage) error {
 • ` + "`/setmodel default gemini-3.1-pro`" + `
 • ` + "`/setmodel lite gemini-3.5-flash-lite`" + `
 • ` + "`/setthinking high`" + `
+• ` + "`/setthinking deepseek high`" + `
 • ` + "`/thinkstream on`" + `
 `
 

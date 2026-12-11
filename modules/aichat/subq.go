@@ -87,32 +87,29 @@ type oaToolDef struct {
 }
 
 type oaRequest struct {
-	Model    string      `json:"model"`
-	Messages []oaMessage `json:"messages"`
-	Tools    []oaToolDef `json:"tools,omitempty"`
+	Model           string           `json:"model"`
+	Messages        []oaMessage      `json:"messages"`
+	Tools           []oaToolDef      `json:"tools,omitempty"`
+	ReasoningEffort string           `json:"reasoning_effort,omitempty"`
+	Stream          bool             `json:"stream,omitempty"`
+	StreamOptions   *oaStreamOptions `json:"stream_options,omitempty"`
+}
+
+type oaChoice struct {
+	Message struct {
+		Content          *string      `json:"content"`
+		ReasoningContent *string      `json:"reasoning_content"`
+		Reasoning        *string      `json:"reasoning"`
+		ToolCalls        []oaToolCall `json:"tool_calls"`
+	} `json:"message"`
+	FinishReason string `json:"finish_reason"`
 }
 
 type oaResponse struct {
-	Model   string `json:"model"`
-	Choices []struct {
-		Message struct {
-			Content   *string      `json:"content"`
-			ToolCalls []oaToolCall `json:"tool_calls"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage struct {
-		PromptTokens        int32 `json:"prompt_tokens"`
-		CompletionTokens    int32 `json:"completion_tokens"`
-		TotalTokens         int32 `json:"total_tokens"`
-		PromptTokensDetails struct {
-			CachedTokens int32 `json:"cached_tokens"`
-		} `json:"prompt_tokens_details"`
-		CompletionTokensDetails struct {
-			ReasoningTokens int32 `json:"reasoning_tokens"`
-		} `json:"completion_tokens_details"`
-	} `json:"usage"`
-	Error *struct {
+	Model   string     `json:"model"`
+	Choices []oaChoice `json:"choices"`
+	Usage   oaUsage    `json:"usage"`
+	Error   *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 }
@@ -262,7 +259,7 @@ func subqRetryable(status int) bool {
 }
 
 // subqCall sends one request body, retrying transient failures.
-func subqCall(ctx context.Context, be *oaBackend, body []byte, status func(string)) (*oaResponse, error) {
+func subqCall(ctx context.Context, be *oaBackend, body []byte, status func(string), thoughts *thoughtStreamer) (*oaResponse, error) {
 	var last error
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
@@ -280,7 +277,8 @@ func subqCall(ctx context.Context, be *oaBackend, body []byte, status func(strin
 		if err := foundryTake(be); err != nil { // foundry (temporary): every upstream request, retries included
 			return nil, err
 		}
-		out, code, err := subqOnce(ctx, be, body)
+		thoughts.reset() // a retry streams its thoughts from the start
+		out, code, err := subqOnce(ctx, be, body, thoughts)
 		if err == nil {
 			return out, nil
 		}
@@ -291,7 +289,7 @@ func subqCall(ctx context.Context, be *oaBackend, body []byte, status func(strin
 	}
 }
 
-func subqOnce(ctx context.Context, be *oaBackend, body []byte) (*oaResponse, int, error) {
+func subqOnce(ctx context.Context, be *oaBackend, body []byte, thoughts *thoughtStreamer) (*oaResponse, int, error) {
 	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, be.URL, bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, err
@@ -303,6 +301,14 @@ func subqOnce(ctx context.Context, be *oaBackend, body []byte) (*oaResponse, int
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 300 && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		out, err := readOASSE(io.LimitReader(resp.Body, 32<<20), thoughts.push)
+		thoughts.flush()
+		if err != nil {
+			return nil, 0, fmt.Errorf("%s: %w", strings.ToLower(be.Label), err)
+		}
+		return out, resp.StatusCode, nil
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return nil, 0, err
@@ -391,6 +397,13 @@ func subqLoop(ctx context.Context, be *oaBackend, contents []*genai.Content, tr 
 		messages = append(messages, conv.convert(c)...)
 	}
 	req := &oaRequest{Model: be.Model}
+	prefs := LoadThinkingPrefsFor(be.Key)
+	usage.Thinking, usage.Stream = prefs.Level, prefs.Stream
+	req.ReasoningEffort = oaReasoningEffort(be.Key, prefs.Level)
+	if prefs.Stream {
+		req.Stream = true
+		req.StreamOptions = &oaStreamOptions{IncludeUsage: true}
+	}
 	pol := foundryPolicy(be, chatID, userID, private) // foundry (temporary)
 
 	status := func(s string) { editStatus(placeholder, s) }
@@ -409,8 +422,9 @@ func subqLoop(ctx context.Context, be *oaBackend, contents []*genai.Content, tr 
 		if err != nil {
 			return "", usage, err
 		}
-		log.Printf("[%s] iteration %d, messages=%d model=%s %s", be.Label, i+1, len(req.Messages), req.Model, tr.prefixReport(req.Messages, body))
-		resp, err := subqCall(ctx, be, body, status)
+		log.Printf("[%s] iteration %d, messages=%d model=%s effort=%q stream=%v %s", be.Label, i+1, len(req.Messages), req.Model, req.ReasoningEffort, req.Stream, tr.prefixReport(req.Messages, body))
+		thoughts := &thoughtStreamer{msg: placeholder, enabled: prefs.Stream}
+		resp, err := subqCall(ctx, be, body, status, thoughts)
 		if err != nil {
 			if final.Len() > 0 || delivered {
 				break

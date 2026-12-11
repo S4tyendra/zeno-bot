@@ -1,0 +1,24 @@
+data: {"id":"80a06e71bb6947faa9b524b1b217b6e3","object":"chat.completion.chunk","created":1796961907,"model":"DeepSeek-V4.1-Flash-1017","choices":[{"index":0,"delta":{"reasoning_content":null,"role":"assistant","content":""},"logprobs":null,"finish_reason":null,"matched_stop":null}]}
+
+data: {"id":"80a06e71bb6947faa9b524b1b217b6e3","object":"chat.completion.chunk","created":1796961907,"model":"DeepSeek-V4.1-Flash-1017","choices":[{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null,"tool_calls":[{"id":"call_5a91a7e47aab434fa2af0b8c","index":0,"type":"function","function":{"name":"get_weather","arguments":""}}]},"logprobs":null,"finish_reason":null,"matched_stop":null}],"usage":null}
+
+data: {"id":"80a06e71bb6947faa9b524b1b217b6e3","object":"chat.completion.chunk","created":1796961907,"model":"DeepSeek-V4.1-Flash-1017","choices":[{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null,"tool_calls":[{"id":null,"index":0,"type":"function","function":{"name":null,"arguments":"{"}}]},"logprobs":null,"finish_reason":null,"matched_stop":null}],"usage":null}
+
+data: {"id":"80a06e71bb6947faa9b524b1b217b6e3","object":"chat.completion.chunk","created":1796961907,"model":"DeepSeek-V4.1-Flash-1017","choices":[{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null,"tool_calls":[{"id":null,"index":0,"type":"function","function":{"name":null,"arguments":"\"city\""}}]},"logprobs":null,"finish_reason":null,"matched_stop":null}],"usage":null}
+
+data: {"id":"80a06e71bb6947faa9b524b1b217b6e3","object":"chat.completion.chunk","created":1796961907,"model":"DeepSeek-V4.1-Flash-1017","choices":[{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null,"tool_calls":[{"id":null,"index":0,"type":"function","function":{"name":null,"arguments":": "}}]},"logprobs":null,"finish_reason":null,"matched_stop":null}],"usage":null}
+
+data: {"id":"80a06e71bb6947faa9b524b1b217b6e3","object":"chat.completion.chunk","created":1796961907,"model":"DeepSeek-V4.1-Flash-1017","choices":[{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null,"tool_calls":[{"id":null,"index":0,"type":"function","function":{"name":null,"arguments":"\""}}]},"logprobs":null,"finish_reason":null,"matched_stop":null}],"usage":null}
+
+data: {"id":"80a06e71bb6947faa9b524b1b217b6e3","object":"chat.completion.chunk","created":1796961907,"model":"DeepSeek-V4.1-Flash-1017","choices":[{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null,"tool_calls":[{"id":null,"index":0,"type":"function","function":{"name":null,"arguments":"Paris"}}]},"logprobs":null,"finish_reason":null,"matched_stop":null}],"usage":null}
+
+data: {"id":"80a06e71bb6947faa9b524b1b217b6e3","object":"chat.completion.chunk","created":1796961907,"model":"DeepSeek-V4.1-Flash-1017","choices":[{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null,"tool_calls":[{"id":null,"index":0,"type":"function","function":{"name":null,"arguments":"\""}}]},"logprobs":null,"finish_reason":null,"matched_stop":null}],"usage":null}
+
+data: {"id":"80a06e71bb6947faa9b524b1b217b6e3","object":"chat.completion.chunk","created":1796961907,"model":"DeepSeek-V4.1-Flash-1017","choices":[{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null,"tool_calls":[{"id":null,"index":0,"type":"function","function":{"name":null,"arguments":"}"}}]},"logprobs":null,"finish_reason":null,"matched_stop":null}],"usage":null}
+
+data: {"id":"80a06e71bb6947faa9b524b1b217b6e3","object":"chat.completion.chunk","created":1796961907,"model":"DeepSeek-V4.1-Flash-1017","choices":[{"index":0,"delta":{"reasoning_content":null},"logprobs":null,"finish_reason":"tool_calls","matched_stop":1}]}
+
+data: {"id":"80a06e71bb6947faa9b524b1b217b6e3","object":"chat.completion.chunk","created":1796961907,"model":"DeepSeek-V4.1-Flash-1017","choices":[],"usage":{"prompt_tokens":295,"total_tokens":335,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":0},"reasoning_tokens":1,"completion_tokens_details":{"reasoning_tokens":1}}}
+
+data: [DONE]
+
