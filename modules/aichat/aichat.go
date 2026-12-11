@@ -197,7 +197,7 @@ func Register(client *telegram.Client) {
 
 func handleAskAI(m *telegram.NewMessage) error {
 	if !FilterAllowed(m) {
-		return nil
+		return publicAsk(m, m.Args()) // foundry (temporary)
 	}
 	return processAIRequest(m, m.Args())
 }
@@ -248,10 +248,13 @@ func handleSearch(m *telegram.NewMessage) error {
 }
 
 func handleMessage(m *telegram.NewMessage) error {
-	if !FilterAllowed(m) {
+	public := !FilterAllowed(m) // foundry (temporary)
+	if public && !publicDeepSeekActive() {
 		return nil
 	}
-	rememberMessageChat(m)
+	if !public {
+		rememberMessageChat(m)
+	}
 	text := m.Text()
 
 	if strings.HasPrefix(text, "/") {
@@ -297,6 +300,9 @@ func handleMessage(m *telegram.NewMessage) error {
 
 	log.Printf("[AiChat] Handled message trigger: query=%q, chatID=%d, sender=%s", query, m.ChatID(), getSenderName(m))
 
+	if public { // foundry (temporary)
+		return publicAsk(m, query)
+	}
 	return processAIRequest(m, query)
 }
 

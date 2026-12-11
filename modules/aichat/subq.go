@@ -277,6 +277,9 @@ func subqCall(ctx context.Context, be *oaBackend, body []byte, status func(strin
 				return nil, ctx.Err()
 			}
 		}
+		if err := foundryTake(be); err != nil { // foundry (temporary): every upstream request, retries included
+			return nil, err
+		}
 		out, code, err := subqOnce(ctx, be, body)
 		if err == nil {
 			return out, nil
@@ -354,6 +357,10 @@ func runOATurn(be *oaBackend, m *telegram.NewMessage, query, followUp string, pl
 	go postAIUsageLog(m, query, usage, err)
 	if err != nil {
 		log.Printf("[%s] error: %v", be.Label, err)
+		if t, ok := foundryErrText(err); ok { // foundry (temporary)
+			editFinal(placeholder, t)
+			return nil
+		}
 		editFinal(placeholder, fmt.Sprintf("❌ %s failed: `%s`", be.Label, truncateString(err.Error(), 180)))
 		return nil
 	}
@@ -383,14 +390,16 @@ func subqLoop(ctx context.Context, be *oaBackend, contents []*genai.Content, tr 
 		tl.add(c)
 		messages = append(messages, conv.convert(c)...)
 	}
-	req := &oaRequest{Model: be.Model, Tools: subqTools()}
+	req := &oaRequest{Model: be.Model}
+	pol := foundryPolicy(be, chatID, userID, private) // foundry (temporary)
 
 	status := func(s string) { editStatus(placeholder, s) }
 	var final strings.Builder
 	var toolsUsed []string
 	delivered, nudged := false, false
 
-	for i := 0; i < maxToolSteps; i++ {
+	for i := 0; i < pol.steps; i++ {
+		req.Tools = pol.tools(i)
 		req.Messages = messages
 		if nudged && i > 0 {
 			// The nudge is for this request only; it never enters the transcript.
@@ -454,6 +463,9 @@ func subqLoop(ctx context.Context, be *oaBackend, contents []*genai.Content, tr 
 					c.bad = "arguments were not valid JSON: " + err.Error()
 					c.fc.Args = map[string]any{}
 				}
+			}
+			if c.bad == "" && !pol.allow(c.fc.Name) { // foundry (temporary)
+				c.bad = "this tool is not available to you"
 			}
 			calls = append(calls, c)
 			parts = append(parts, &genai.Part{FunctionCall: c.fc})
